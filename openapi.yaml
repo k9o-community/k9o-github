@@ -1,0 +1,872 @@
+openapi: "3.1.0"
+info:
+  title: GitHub Runtime API
+  description: |
+    Runtime API of the GitHub extension. It serves the webhook ingress `POST /github`, which records GitHub deliveries in
+    the project's own tables, `GET /sync/status` to the Console page, and eight operator routes that each make one GitHub
+    call through the platform's credential egress on the `github-api` role: pull requests, issues, releases, workflow
+    dispatch and a repository list. The credential is bound to the install in the Console and added by the platform; the
+    extension holds none.
+
+    The gateway verifies the `X-Hub-Signature-256` HMAC-SHA256 signature before the extension sees a delivery. The scheme
+    carries no signed timestamp, so the handler is idempotent on the sha256 of the signed body. A delivery whose event type
+    is not in the install's Recorded event types setting is acknowledged and counted, and nothing is stored for it.
+
+    The operator routes need the project role PROJECT_ADMIN. Each builds the GitHub request only from the fields listed
+    here, within GitHub's own limits, and answers ids, numbers, state, page addresses and times only. A request body never
+    changes an install setting. Errors have the form `{ "error": { "code", "message", "context" } }`.
+  version: "1.5.3"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/github/v1"
+    description: GitHub runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: webhook
+    description: Inbound webhook ingress (signature verified by the gateway)
+  - name: sync
+    description: Console status
+  - name: pulls
+    description: Pull requests
+  - name: issues
+    description: Issues and comments
+  - name: releases
+    description: Releases
+  - name: actions
+    description: Workflow dispatch
+  - name: repos
+    description: Repository list
+
+paths:
+
+  /github:
+    post:
+      operationId: webhook_receive
+      x-k9o-method: webhooks.receive
+      summary: Inbound GitHub webhook receiver
+      description: |
+        Receives GitHub webhook deliveries. The gateway verifies the signature
+        before the extension sees a delivery; a delivery with a bad signature never
+        reaches the handler. Idempotent: a byte-identical replay of a signed body has
+        one effect (keyed on sha256 of the raw body, not on X-GitHub-Delivery).
+      tags: [webhook]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: |
+                Raw GitHub webhook payload (vendor-specific shape; refer to
+                GitHub webhook docs for canonical shapes per event type).
+              additionalProperties: true
+      responses:
+        "200":
+          description: Event processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id: { type: string }
+                  processed: { type: boolean }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /sync/status:
+    get:
+      operationId: sync_status_get
+      x-k9o-method: sync.status
+      summary: Console status of the recorded data
+      description: |
+        Served to the Console page (operator JWT, role PROJECT_VIEWER or above). Counts the rows in the extension's own
+        tables and reports the newest time seen in each. It makes no GitHub call and returns no row content. Each count is
+        read from at most 1000 rows, so a count of 1000 means 1000 or more; `approximate` is true when any count reached
+        that cap. `dropped_by_flag` is the total of the integer counts kept for deliveries dropped by the event type setting. A project
+        that has recorded nothing gets 200 with zero counts.
+      tags: [sync]
+      parameters:
+        - name: installation_id
+          in: query
+          required: true
+          description: The installation shown on the page. Echoed back; must not be blank.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: Counts per resource type
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [installation_id, per_resource, count_cap, approximate, dropped_by_flag]
+                properties:
+                  installation_id: { type: string }
+                  per_resource:
+                    type: array
+                    items:
+                      type: object
+                      required: [resource_type, events_consumed]
+                      properties:
+                        resource_type:
+                          type: string
+                          enum: [events, repositories, pull_requests, issues, releases]
+                        events_consumed: { type: integer, minimum: 0, description: Rows counted, at most count_cap. }
+                        last_event_at: { type: integer, format: int64, description: Newest time seen, epoch seconds. Absent when there are no rows. }
+                  count_cap: { type: integer, example: 1000 }
+                  approximate: { type: boolean }
+                  dropped_by_flag: { type: integer, minimum: 0, description: "Deliveries acknowledged and dropped because their event type is not in the install's Recorded event types setting. A count only." }
+        "400":
+          description: installation_id is missing or blank
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /pulls:
+    post:
+      operationId: pulls_create
+      x-k9o-method: pulls.create
+      summary: Create a pull request
+      description: |
+        Makes one GitHub call. The GitHub body is built only from the fields listed here; any other body field is ignored.
+      tags: [pulls]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo, title, head, base]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  title: { type: string, maxLength: 256 }
+                  head: { type: string, maxLength: 255 }
+                  base: { type: string, maxLength: 255 }
+                  body: { type: string, maxLength: 65536 }
+                  draft: { type: boolean }
+                additionalProperties: true
+      responses:
+        "201":
+          description: The pull request was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullRequestResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /pulls/{number}/merge:
+    post:
+      operationId: pulls_merge
+      x-k9o-method: pulls.merge
+      summary: Merge a pull request
+      description: |
+        Makes one GitHub call.
+      tags: [pulls]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - name: number
+          in: path
+          required: true
+          description: The pull request number.
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  merge_method: { type: string, enum: [merge, squash, rebase] }
+                  commit_title: { type: string, maxLength: 256 }
+                  commit_message: { type: string, maxLength: 65536 }
+                additionalProperties: true
+      responses:
+        "200":
+          description: The merge answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MergeResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /issues:
+    post:
+      operationId: issues_create
+      x-k9o-method: issues.create
+      summary: Create an issue
+      description: |
+        Makes one GitHub call.
+      tags: [issues]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo, title]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  title: { type: string, maxLength: 256 }
+                  body: { type: string, maxLength: 65536 }
+                  labels: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 50 } }
+                additionalProperties: true
+      responses:
+        "201":
+          description: The issue was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssueResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /issues/{number}/comments:
+    post:
+      operationId: issues_comment
+      x-k9o-method: issues.comment
+      summary: Comment on an issue or pull request
+      description: |
+        Makes one GitHub call.
+      tags: [issues]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - name: number
+          in: path
+          required: true
+          description: The issue or pull request number.
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo, body]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  body: { type: string, minLength: 1, maxLength: 65536 }
+                additionalProperties: true
+      responses:
+        "201":
+          description: The comment was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommentResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /issues/{number}/close:
+    post:
+      operationId: issues_close
+      x-k9o-method: issues.close
+      summary: Close an issue
+      description: |
+        Makes one GitHub call.
+      tags: [issues]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - name: number
+          in: path
+          required: true
+          description: The issue number.
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  reason: { type: string, enum: [completed, not_planned] }
+                additionalProperties: true
+      responses:
+        "200":
+          description: The issue was closed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClosedIssueResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /releases:
+    post:
+      operationId: releases_create
+      x-k9o-method: releases.create
+      summary: Create a release
+      description: |
+        Makes one GitHub call.
+      tags: [releases]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo, tag_name]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  tag_name: { type: string, maxLength: 255 }
+                  name: { type: string, maxLength: 256 }
+                  body: { type: string, maxLength: 125000 }
+                  target_commitish: { type: string, maxLength: 255 }
+                  draft: { type: boolean }
+                  prerelease: { type: boolean }
+                additionalProperties: true
+      responses:
+        "201":
+          description: The release was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReleaseResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /actions/dispatch:
+    post:
+      operationId: actions_dispatch
+      x-k9o-method: actions.dispatch
+      summary: Start a workflow run
+      description: |
+        Makes one GitHub call. The route is refused with 403 K9O_FEATURE_DISABLED before anything is sent while the install's Workflow dispatch setting is off or cannot be read. A request body never turns the setting on.
+      tags: [actions]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+                type: object
+                required: [owner, repo, workflow, ref]
+                properties:
+                  owner: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  repo: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+                  workflow: { type: string, maxLength: 255, description: "The workflow file name or id." }
+                  ref: { type: string, maxLength: 255 }
+                  inputs:
+                    type: object
+                    maxProperties: 10
+                    description: At most 10 entries; each value is a string of at most 1024 characters.
+                    additionalProperties: { type: string, maxLength: 1024 }
+                additionalProperties: true
+      responses:
+        "200":
+          description: The workflow run was requested.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DispatchResult" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  /repos:
+    get:
+      operationId: repos_list
+      x-k9o-method: repos.list
+      summary: List one page of an owner's repositories
+      description: |
+        Makes one GitHub call and reads exactly one page of at most 100 repositories. `has_more` says whether GitHub has a next page; ask for it with `page`.
+      tags: [repos]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - name: owner
+          in: query
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+        - name: per_page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+      responses:
+        "200":
+          description: One page of repositories.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RepositoryPage" }
+        "400":
+          description: The body or a parameter is not valid. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "401":
+          description: No signed-in operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "403":
+          description: The operator lacks PROJECT_ADMIN, or the route is turned off for this install.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "404":
+          description: "GITHUB_REPOSITORY_NOT_FOUND: GitHub could not find the repository or item."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409":
+          description: "K9O_STATE_CONFLICT with reason credential_not_bound: no GitHub credential is bound to this install. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "410":
+          description: GITHUB_INSTALLATION_SUSPENDED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "429":
+          description: "K9O_RATE_LIMITED: the install's per-minute limit is reached. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "502":
+          description: "K9O_UPSTREAM_UNAVAILABLE: GitHub could not be reached or answered with an error. The GitHub status is the only detail."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "503":
+          description: "GITHUB_API_RATE_LIMITED, or settings_unavailable or rate_counter_unavailable: the install settings or the call counter could not be read. Nothing was sent."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+
+components:
+  securitySchemes:
+    operatorJwt:
+      type: http
+      scheme: bearer
+      description: The operator's signed-in token, verified by the gateway.
+  schemas:
+
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context:
+              type: object
+              additionalProperties: true
+
+    PullRequestResult:
+      type: object
+      properties:
+        id: { type: [integer, "null"], format: int64 }
+        number: { type: [integer, "null"] }
+        state: { type: [string, "null"] }
+        html_url: { type: [string, "null"] }
+        created_at: { type: [string, "null"], format: date-time }
+
+    MergeResult:
+      type: object
+      properties:
+        merged: { type: [boolean, "null"] }
+        sha: { type: [string, "null"] }
+
+    IssueResult:
+      type: object
+      properties:
+        id: { type: [integer, "null"], format: int64 }
+        number: { type: [integer, "null"] }
+        state: { type: [string, "null"] }
+        html_url: { type: [string, "null"] }
+        created_at: { type: [string, "null"], format: date-time }
+
+    ClosedIssueResult:
+      type: object
+      properties:
+        id: { type: [integer, "null"], format: int64 }
+        number: { type: [integer, "null"] }
+        state: { type: [string, "null"] }
+        html_url: { type: [string, "null"] }
+        closed_at: { type: [string, "null"], format: date-time }
+
+    CommentResult:
+      type: object
+      properties:
+        id: { type: [integer, "null"], format: int64 }
+        html_url: { type: [string, "null"] }
+        created_at: { type: [string, "null"], format: date-time }
+
+    ReleaseResult:
+      type: object
+      properties:
+        id: { type: [integer, "null"], format: int64 }
+        draft: { type: [boolean, "null"] }
+        prerelease: { type: [boolean, "null"] }
+        html_url: { type: [string, "null"] }
+        created_at: { type: [string, "null"], format: date-time }
+        published_at: { type: [string, "null"], format: date-time }
+
+    DispatchResult:
+      type: object
+      required: [dispatched]
+      properties:
+        dispatched: { type: boolean }
+
+    RepositoryPage:
+      type: object
+      required: [repositories, page, per_page, has_more]
+      properties:
+        repositories:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            properties:
+              id: { type: [integer, "null"], format: int64 }
+              full_name: { type: [string, "null"] }
+              private: { type: [boolean, "null"] }
+              html_url: { type: [string, "null"] }
+        page: { type: integer }
+        per_page: { type: integer }
+        has_more: { type: boolean }
